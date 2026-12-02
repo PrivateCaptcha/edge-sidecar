@@ -56,6 +56,8 @@ const (
 	EdgeTokenSigningPrivateKeyKey
 	EdgeTokenSigningPublicKeyKey
 	EdgeTokenSecondaryPublicKeyKey
+	ShutdownDelayKey
+	MinSolveTimeAtMediumKey
 	// Add new fields _above_
 	COMMON_CONFIG_KEYS_COUNT
 )

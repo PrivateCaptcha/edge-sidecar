@@ -9,6 +9,7 @@ import (
 	"net"
 	"strconv"
 	"strings"
+	"time"
 	"unicode"
 
 	"github.com/PrivateCaptcha/PrivateCaptcha/pkg/common"
@@ -23,6 +24,27 @@ var (
 	errBareIPURLLiteral = errors.New("bare IPv6 literal must be bracketed in a URL")
 )
 
+func MinSolveTimeAtMedium(ctx context.Context, item common.ConfigItem) *time.Duration {
+	if item == nil || item.Value() == "" {
+		return nil
+	}
+	minimum, err := parseMinSolveTimeAtMedium(item.Value())
+	if err != nil {
+		slog.WarnContext(ctx, "Invalid minimum solve time at medium; disabling timing heuristic",
+			"value", item.Value(), common.ErrAttr(err))
+		return nil
+	}
+	return &minimum
+}
+
+func parseMinSolveTimeAtMedium(value string) (time.Duration, error) {
+	minimum, err := time.ParseDuration(value)
+	if err != nil || minimum <= 0 {
+		return 0, errors.New("minimum solve time at medium must be a positive duration")
+	}
+	return minimum, nil
+}
+
 // Argon2IDMemoryBudgetKiB validates the process-wide capacity from a config item.
 func Argon2IDMemoryBudgetKiB(ctx context.Context, item common.ConfigItem, minimumKiB int64) int64 {
 	if item == nil {
@@ -32,32 +54,38 @@ func Argon2IDMemoryBudgetKiB(ctx context.Context, item common.ConfigItem, minimu
 	if value == "" {
 		return 0
 	}
-	budgetMiB, err := strconv.ParseInt(value, 10, 64)
-	if err == nil && budgetMiB == 0 {
-		return 0
-	}
-	reason := ""
-
-	switch {
-	case err != nil:
-		reason = "value is not a valid integer"
-	case budgetMiB < 0:
-		reason = "value must be positive"
-	case budgetMiB > math.MaxInt64/kiBPerMiB:
-		reason = "value overflows the semaphore capacity"
-	case budgetMiB*kiBPerMiB < minimumKiB:
-		reason = "value is below the selected profile minimum"
-	default:
-		return budgetMiB * kiBPerMiB
+	capacity, err := parseArgon2IDMemoryBudget(value, minimumKiB)
+	if err == nil {
+		return capacity
 	}
 
 	slog.WarnContext(ctx, "Invalid Argon2id memory budget; using fallback",
 		"environment", "PC_ARGON2_MEMORY_BUDGET_MIB",
 		"value", value,
-		"reason", reason,
+		"reason", err.Error(),
 		"minimumKiB", minimumKiB,
 		"fallbackMiB", defaultArgon2IDMemoryBudgetMiB)
 	return defaultArgon2IDMemoryBudgetMiB * kiBPerMiB
+}
+
+func parseArgon2IDMemoryBudget(value string, minimumKiB int64) (int64, error) {
+	budgetMiB, err := strconv.ParseInt(value, 10, 64)
+	if err == nil && budgetMiB == 0 {
+		return 0, nil
+	}
+
+	switch {
+	case err != nil:
+		return 0, errors.New("value is not a valid integer")
+	case budgetMiB < 0:
+		return 0, errors.New("value must be positive")
+	case budgetMiB > math.MaxInt64/kiBPerMiB:
+		return 0, errors.New("value overflows the semaphore capacity")
+	case budgetMiB*kiBPerMiB < minimumKiB:
+		return 0, errors.New("value is below the selected profile minimum")
+	default:
+		return budgetMiB * kiBPerMiB, nil
+	}
 }
 
 func AsInt(item common.ConfigItem, fallback int) int {
@@ -71,6 +99,13 @@ func AsInt(item common.ConfigItem, fallback int) int {
 	} else {
 		return i
 	}
+}
+
+func AsDuration(item common.ConfigItem, fallback time.Duration) time.Duration {
+	if value, err := time.ParseDuration(item.Value()); err == nil {
+		return value
+	}
+	return fallback
 }
 
 func AsBool(item common.ConfigItem) bool {

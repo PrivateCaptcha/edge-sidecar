@@ -9,8 +9,9 @@ import (
 	"fmt"
 	"net/netip"
 
-	"github.com/jackc/pgx/v5/pgtype"
 	"time"
+
+	"github.com/jackc/pgx/v5/pgtype"
 )
 
 type AccessLevel string
@@ -457,13 +458,14 @@ func (ns NullRuleConditionOperator) Value() (driver.Value, error) {
 type RuleConditionProperty string
 
 const (
-	RuleConditionPropertyUserAgent      RuleConditionProperty = "user_agent"
-	RuleConditionPropertyIPAddress      RuleConditionProperty = "ip_address"
-	RuleConditionPropertyCountryCode    RuleConditionProperty = "country_code"
-	RuleConditionPropertyDomain         RuleConditionProperty = "domain"
-	RuleConditionPropertyHTTPHeaderName RuleConditionProperty = "http_header_name"
-	RuleConditionPropertyAlways         RuleConditionProperty = "always"
-	RuleConditionPropertyBrowserVersion RuleConditionProperty = "browser_version"
+	RuleConditionPropertyUserAgent           RuleConditionProperty = "user_agent"
+	RuleConditionPropertyIPAddress           RuleConditionProperty = "ip_address"
+	RuleConditionPropertyCountryCode         RuleConditionProperty = "country_code"
+	RuleConditionPropertyDomain              RuleConditionProperty = "domain"
+	RuleConditionPropertyHTTPHeaderName      RuleConditionProperty = "http_header_name"
+	RuleConditionPropertyAlways              RuleConditionProperty = "always"
+	RuleConditionPropertyBrowserVersion      RuleConditionProperty = "browser_version"
+	RuleConditionPropertyClientSideDetection RuleConditionProperty = "client_side_detection"
 )
 
 func (e *RuleConditionProperty) Scan(src interface{}) error {
@@ -504,9 +506,10 @@ func (ns NullRuleConditionProperty) Value() (driver.Value, error) {
 type SessionChallengeKind string
 
 const (
-	SessionChallengeKindSignIn       SessionChallengeKind = "sign_in"
-	SessionChallengeKindRegistration SessionChallengeKind = "registration"
-	SessionChallengeKindEmailChange  SessionChallengeKind = "email_change"
+	SessionChallengeKindSignIn                SessionChallengeKind = "sign_in"
+	SessionChallengeKindRegistration          SessionChallengeKind = "registration"
+	SessionChallengeKindEmailChange           SessionChallengeKind = "email_change"
+	BackendSessionChallengeKindEmailChangeNew SessionChallengeKind = "email_change_new"
 )
 
 func (e *SessionChallengeKind) Scan(src interface{}) error {
@@ -782,6 +785,7 @@ type Property struct {
 	CreatorID                 pgtype.Int4        `db:"creator_id" json:"creator_id"`
 	OrgOwnerID                pgtype.Int4        `db:"org_owner_id" json:"org_owner_id"`
 	Domain                    string             `db:"domain" json:"domain"`
+	DomainASCII               string             `db:"-" json:"-"`
 	Level                     pgtype.Int2        `db:"level" json:"level"`
 	Salt                      []byte             `db:"salt" json:"salt"`
 	Growth                    DifficultyGrowth   `db:"growth" json:"growth"`
