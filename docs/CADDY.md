@@ -88,3 +88,24 @@ caddy reload --config /etc/caddy/Caddyfile --adapter caddyfile
 ```
 
 For separate hosts or containers, replace the loopback addresses with private upstream addresses. An environment-based version is in [`Caddyfile.example`](../docker/Caddyfile.example).
+
+### Forms
+
+To protect N8N forms you need to pass more headers down (in protected section)
+
+```
+handle @protected {
+    header >Cache-Control "private, no-store"
+
+    forward_auth 127.0.0.1:34637 {
+        # ...
+    }
+
+    reverse_proxy localhost:5678 {
+        flush_interval -1
+
+        # Allow the form to retain its actual origin   <--------------
+        header_down Content-Security-Policy "(^|;[[:space:]]*)sandbox([[:space:]]|;|$)" "$1sandbox allow-same-origin$2"
+    }
+}
+```
