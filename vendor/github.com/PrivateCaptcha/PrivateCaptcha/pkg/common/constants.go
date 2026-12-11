@@ -24,6 +24,7 @@ const (
 	ParamURL                       = "url"
 	ParamCSRFToken                 = "csrf_token"
 	ParamVerificationCode          = "vcode"
+	ParamVerifyNewEmail            = "verify_new_email"
 	ParamDomain                    = "domain"
 	ParamDifficulty                = "difficulty"
 	ParamGrowth                    = "growth"
@@ -80,6 +81,7 @@ const (
 	ParamOnboarding                = "onboarding"
 	ParamBody                      = "body"
 	ParamQuery                     = "query"
+	ParamBranding                  = "branding"
 	All                            = "all"
 )
 
@@ -90,6 +92,8 @@ var (
 	HeaderAuthorization         = http.CanonicalHeaderKey("Authorization")
 	HeaderCSRFToken             = http.CanonicalHeaderKey("X-CSRF-Token")
 	HeaderCaptchaVersion        = http.CanonicalHeaderKey("X-PC-Captcha-Version")
+	HeaderPuzzleVersion         = http.CanonicalHeaderKey("X-PC-Puzzle-Version")
+	HeaderClientHints           = http.CanonicalHeaderKey("X-PC-Client-Hints")
 	HeaderCaptchaCompat         = http.CanonicalHeaderKey("X-Captcha-Compat-Version")
 	HeaderAPIKey                = http.CanonicalHeaderKey("X-API-Key")
 	HeaderAccessControlOrigin   = http.CanonicalHeaderKey("Access-Control-Allow-Origin")
