@@ -12,6 +12,7 @@ import (
 	"net/netip"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/PrivateCaptcha/PrivateCaptcha/pkg/common"
@@ -46,6 +47,7 @@ type Verifier struct {
 	UserFingerprintKey      *userFingerprintKey
 	FingerprintHeaderKey    common.ConfigItem
 	Argon2IDMemoryBudgetKey common.ConfigItem
+	MinSolveTimeAtMediumKey common.ConfigItem
 	FingerprintHeader       string
 	UAParser                *useragent.Parser
 	Store                   db.Implementor
@@ -56,6 +58,7 @@ type Verifier struct {
 	verificationMu          sync.RWMutex
 	verificationSemaphore   *semaphore.Weighted
 	verificationCapacityKiB int64
+	minSolveTimeAtMedium    atomic.Pointer[time.Duration]
 }
 
 var _ PuzzleEngine = (*Verifier)(nil)
@@ -67,12 +70,14 @@ func NewVerifier(cfg common.ConfigStore, store db.Implementor, fingerprintHeader
 
 	testPuzzle := puzzle.NewComputePuzzle(0 /*puzzle ID*/, db.TestPropertyUUID.Bytes, 0 /*difficulty*/)
 	budgetKey := cfg.Get(common.Argon2IDMemoryBudgetKey)
+	minSolveTimeKey := cfg.Get(common.MinSolveTimeAtMediumKey)
 	capacity := config.Argon2IDMemoryBudgetKiB(context.Background(), budgetKey, int64(puzzle.Argon2IDMemoryKiB))
 	return &Verifier{
 		Salt:                    NewPuzzleSalt(cfg.Get(common.APISaltKey)),
 		UserFingerprintKey:      NewUserFingerprintKey(cfg.Get(common.UserFingerprintIVKey)),
 		FingerprintHeaderKey:    fingerprintHeaderKey,
 		Argon2IDMemoryBudgetKey: budgetKey,
+		MinSolveTimeAtMediumKey: minSolveTimeKey,
 		FingerprintHeader:       fingerprintHeaderKey.Value(),
 		UAParser:                uaParser,
 		Store:                   store,
@@ -108,6 +113,7 @@ func (v *Verifier) Update(ctx context.Context) error {
 	}
 
 	v.UpdateMemoryBudget(ctx)
+	v.updateMinSolveTimeAtMedium(ctx)
 
 	return nil
 }
@@ -121,6 +127,10 @@ func (v *Verifier) UpdateMemoryBudget(ctx context.Context) {
 		v.verificationSemaphore = semaphore.NewWeighted(capacity)
 		v.verificationCapacityKiB = capacity
 	}
+}
+
+func (v *Verifier) updateMinSolveTimeAtMedium(ctx context.Context) {
+	v.minSolveTimeAtMedium.Store(config.MinSolveTimeAtMedium(ctx, v.MinSolveTimeAtMediumKey))
 }
 
 func (v *Verifier) argon2IDEnabled() bool {
@@ -227,8 +237,22 @@ func (v *Verifier) checkUserPermissions(ctx context.Context, property *dbgen.Pro
 	// currently we just allow all access and rely on userLimiter logic in APIs but we should somehow check
 	// this here as well. So if user has inactive subscription, they shouldn't access their own properties
 	// but they can access properties from other ("valid") orgs where they are a member
-	if (property.OrgOwnerID.Int32 == userID) || (property.CreatorID.Int32 == userID) {
+	if property.OrgOwnerID.Int32 == userID {
 		return true
+	}
+
+	if property.CreatorID.Int32 == userID {
+		// A property creator keeps access only while they are still a member of the
+		// organization that owns the property: leaving the organization or being
+		// removed from it must revoke verification access.
+		if !property.OrgID.Valid || v.Store.CheckUserPropertyAccess(ctx, property, userID) {
+			return true
+		}
+
+		slog.WarnContext(ctx, "Property creator is not a member of the owning organization", "userID", userID,
+			"propID", property.ID, "orgID", property.OrgID.Int32)
+
+		return false
 	}
 
 	slog.DebugContext(ctx, "Org owner does not match expected owner", "expectedOwner", userID,
@@ -264,9 +288,10 @@ func (v *Verifier) verify(
 ) (*puzzle.VerifyResult, *dbgen.Property, error) {
 	puzzleObject, property, perr := v.verifyPuzzleValid(ctx, verifyPayload, tnow)
 	result := puzzle.NewVerifyResult(perr)
+	createdAtFishy := false
 	if puzzleObject != nil && !puzzleObject.IsZero() {
 		result.PuzzleID = puzzleObject.PuzzleID()
-		// The puzzle bytes are untrusted until their signature is verified (and we parse expiration/creation time from bytes)
+		// The puzzle bytes are untrusted until their signature is verified (and expiration is parsed from those bytes)
 		// Zero CreatedAt means the result is not reportable so we protect DB from attacker-controlled rows (and previously
 		// we used result.Valid() which checks IDs and CreatedAt, but not the verification error)
 		// So we want to establish fact of: "Non-zero analytics timestamps came from a signature-validated puzzle"
@@ -274,11 +299,15 @@ func (v *Verifier) verify(
 			result.ExpiresAt = puzzleObject.Expiration().UTC()
 			validityPeriod := puzzle.DefaultValidityPeriod
 			if property != nil && !puzzleObject.IsStub() {
-				// NOTE: user could have changed property validity interval of course in between but it should be an edge-case
-				// and it does not affect verification as we rely on expiration rather than creation
 				validityPeriod = property.ValidityInterval
 			}
-			result.CreatedAt = result.ExpiresAt.Add(-min(validityPeriod, puzzle.MaxValidityPeriod))
+			validityPeriod = min(validityPeriod, puzzle.MaxValidityPeriod)
+			// If the property's interval was lowered after issuance, the inferred CreatedAt lands in the future; the timing heuristic is unreliable then, so we skip it and record the MaxValidityPeriod bound.
+			result.CreatedAt = result.ExpiresAt.Add(-validityPeriod)
+			if result.CreatedAt.After(tnow) {
+				createdAtFishy = true
+				result.CreatedAt = result.ExpiresAt.Add(-puzzle.MaxValidityPeriod)
+			}
 		}
 	}
 	if property != nil {
@@ -308,7 +337,13 @@ func (v *Verifier) verify(
 			}
 		} else {
 			slog.ErrorContext(ctx, "Failed to fetch valid owner ID", "puzzleID", puzzleObject.PuzzleID(), common.ErrAttr(err))
-			return nil, property, errPuzzleOwner
+			// Only genuine auth failures collapse to errPuzzleOwner (-> 403). Infrastructure
+			// errors propagate as-is so the verify handlers' default branch returns 5xx,
+			// matching how the AuthMiddleware classifies the same lookup.
+			if errors.Is(err, errInvalidAPIKey) || errors.Is(err, errAPIKeyScope) || errors.Is(err, errAPIKeyNotSet) {
+				return nil, property, errPuzzleOwner
+			}
+			return nil, property, err
 		}
 	}
 
@@ -323,20 +358,30 @@ func (v *Verifier) verify(
 		return result, property, nil
 	}
 
-	metadata, verr, err := v.verifyPayload(ctx, verifyPayload, skipMemorySemaphore)
-	if err != nil || verr != puzzle.VerifyNoError {
+	var maxSolveTime *time.Duration
+	// Skip the solution-timing heuristic when CreatedAt is fishy (see above).
+	if !result.CreatedAt.IsZero() && !createdAtFishy {
+		// Bound client-reported time by the age inferred from the signed expiration.
+		maxSolveTime = new(tnow.Sub(result.CreatedAt))
+	}
+	metadata, verr, err := v.verifyPayload(ctx, verifyPayload, maxSolveTime, skipMemorySemaphore)
+	if err != nil || (verr != puzzle.VerifyNoError && verr != puzzle.SolutionTimingError) {
 		reservation.Release()
 	}
 	if err != nil {
 		return nil, property, err
 	}
+
+	result.EdgeTokenValidity = puzzleObject.EdgeTokenValidity()
+	result.PuzzleVersion = puzzleObject.Version()
+
 	if verr != puzzle.VerifyNoError {
 		// NOTE: unlike solutions/puzzle, diagnostics bytes can be totally tampered
 		vlog := slog.With("result", verr.String(), "clientError", metadata.ErrorCode(), "elapsedMillis", metadata.ElapsedMillis(), "puzzleID", puzzleObject.PuzzleID())
 		if property != nil {
 			vlog = vlog.With("userID", property.OrgOwnerID.Int32, "propID", property.ID)
 		}
-		vlog.WarnContext(ctx, "Failed to verify solutions")
+		vlog.WarnContext(ctx, "Puzzle verification returned a diagnostic")
 
 		result.SetError(verr)
 		return result, property, nil
@@ -345,9 +390,10 @@ func (v *Verifier) verify(
 	return result, property, nil
 }
 
-func (v *Verifier) verifyPayload(ctx context.Context, payload puzzle.SolutionPayload, skipMemorySemaphore bool) (*puzzle.Metadata, puzzle.VerifyError, error) {
+func (v *Verifier) verifyPayload(ctx context.Context, payload puzzle.SolutionPayload, maxSolveTime *time.Duration, skipMemorySemaphore bool) (*puzzle.Metadata, puzzle.VerifyError, error) {
+	minimum := v.minSolveTimeAtMedium.Load()
 	if payload.Puzzle().Challenge() != puzzle.ChallengeArgon2ID {
-		metadata, result := payload.VerifySolutions(ctx)
+		metadata, result := payload.VerifySolutions(ctx, minimum, maxSolveTime)
 		return metadata, result, nil
 	}
 	v.verificationMu.RLock()
@@ -359,7 +405,7 @@ func (v *Verifier) verifyPayload(ctx context.Context, payload puzzle.SolutionPay
 		if err := ctx.Err(); err != nil {
 			return nil, puzzle.VerifyNoError, err
 		}
-		metadata, result := payload.VerifySolutions(ctx)
+		metadata, result := payload.VerifySolutions(ctx, minimum, maxSolveTime)
 		return metadata, result, nil
 	}
 	if v.verificationSemaphore == nil {
@@ -386,7 +432,7 @@ func (v *Verifier) verifyPayload(ctx context.Context, payload puzzle.SolutionPay
 	if ctx.Err() != nil {
 		return nil, puzzle.VerifyNoError, ctx.Err()
 	}
-	metadata, result := payload.VerifySolutions(ctx)
+	metadata, result := payload.VerifySolutions(ctx, minimum, maxSolveTime)
 	return metadata, result, nil
 }
 
@@ -496,7 +542,9 @@ func (v *Verifier) PuzzleForRequest(r *http.Request, levels *difficulty.Levels, 
 
 	verificationRate := v.PropertyStats.VerificationRate(property.ID, tnow)
 	puzzleDifficulty, _, err := levels.DifficultyEx(ctx, fingerprint, difficultyProperty, tnow, verificationRate)
-	challenge, wireDifficulty, fallback, challengeErr := selectPropertyChallenge(property.Challenge, puzzleDifficulty, r.Header.Get(common.HeaderCaptchaVersion), v.argon2IDEnabled())
+	// Solver capability is independent of the supported puzzle wire format.
+	captchaVersion := r.Header.Get(common.HeaderCaptchaVersion)
+	challenge, wireDifficulty, fallback, challengeErr := selectPropertyChallenge(property.Challenge, puzzleDifficulty, captchaVersion, v.argon2IDEnabled())
 	if challengeErr != nil {
 		slog.ErrorContext(ctx, "Invalid property challenge", "propID", property.ID, "challenge", property.Challenge, common.ErrAttr(challengeErr))
 		return nil, property, challengeErr
@@ -509,6 +557,12 @@ func (v *Verifier) PuzzleForRequest(r *http.Request, levels *difficulty.Levels, 
 	}
 	if err := result.Init(property.ValidityInterval); err != nil {
 		slog.ErrorContext(ctx, "Failed to init puzzle", common.ErrAttr(err))
+	}
+	// Older "1"/"2" senders cannot parse v3 unless they separately advertise it.
+	// Preserve the existing v3 behavior for other captcha-version values and omission.
+	supportsV3 := r.Header.Get(common.HeaderPuzzleVersion) == "3" || (captchaVersion != "1" && captchaVersion != "2")
+	if property.EdgeTokenValidityInterval > 0 && supportsV3 {
+		result.SetEdgeTokenValidity(difficultyProperty.EdgeTokenValidity())
 	}
 
 	accessRecord := v.createPuzzleAccess(difficultyProperty, fingerprint, result, tnow, ri)

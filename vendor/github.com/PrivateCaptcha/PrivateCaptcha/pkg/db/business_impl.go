@@ -19,6 +19,7 @@ import (
 	"github.com/PrivateCaptcha/PrivateCaptcha/pkg/session"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
+	"golang.org/x/net/idna"
 )
 
 const (
@@ -309,6 +310,8 @@ func mutationOutcome(value string) (session.TransitionOutcome, error) {
 		return session.TransitionSucceeded, nil
 	case session.TransitionInvalidCode:
 		return session.TransitionInvalidCode, nil
+	case session.TransitionCancelled:
+		return session.TransitionCancelled, nil
 	default:
 		return "", fmt.Errorf("unexpected session transition outcome %q", value)
 	}
@@ -321,7 +324,7 @@ func challengeKindMatches(record *dbgen.InspectSessionChallengeRow, kind session
 			(actualKind == session.ChallengeKindSignIn || actualKind == session.ChallengeKindRegistration)
 	}
 	expectedState := dbgen.SessionStatePending
-	if kind == session.ChallengeKindEmailChange {
+	if kind == session.ChallengeKindEmailChange || kind == session.ChallengeKindEmailChangeNew {
 		expectedState = dbgen.SessionStateAuthenticated
 	}
 	return record.State == expectedState && actualKind == kind
@@ -346,16 +349,17 @@ func (impl *BusinessStoreImpl) inspectChallengeMiss(
 		return "", err
 	}
 
-	if kind != session.ChallengeKindEmailChange &&
+	if kind != session.ChallengeKindEmailChange && kind != session.ChallengeKindEmailChangeNew &&
 		challengeKindMatches(record, "") &&
 		!record.SessionExpired && challengeAttemptsExhausted(record, maxAttempts) {
 		return session.TransitionAttemptsExhausted, nil
 	}
+	if (kind == session.ChallengeKindEmailChange || kind == session.ChallengeKindEmailChangeNew) &&
+		record.State == dbgen.SessionStateAuthenticated && !record.SessionExpired && challengeAttemptsExhausted(record, maxAttempts) {
+		return session.TransitionAttemptsExhausted, nil
+	}
 	if !challengeKindMatches(record, kind) {
 		return session.TransitionStale, nil
-	}
-	if kind == session.ChallengeKindEmailChange && !record.SessionExpired && challengeAttemptsExhausted(record, maxAttempts) {
-		return session.TransitionAttemptsExhausted, nil
 	}
 	if record.SessionExpired || record.ChallengeExpired.Bool {
 		return session.TransitionExpired, nil
@@ -636,7 +640,7 @@ func (impl *BusinessStoreImpl) CreateRegistrationSuccessor(ctx context.Context, 
 }
 
 func (impl *BusinessStoreImpl) ConsumeEmailChangeChallenge(ctx context.Context, params *dbgen.ConsumeEmailChangeChallengeParams) (*session.EmailChangeChallengeConsumeResult, error) {
-	if params == nil || params.SessionID == "" || !params.ChallengeCode.Valid || params.MaxAttempts <= 0 {
+	if params == nil || params.SessionID == "" || !params.ChallengeCode.Valid || !params.ChallengeEmail.Valid || params.MaxAttempts <= 0 {
 		return nil, ErrInvalidInput
 	}
 	if impl.querier == nil {
@@ -645,11 +649,54 @@ func (impl *BusinessStoreImpl) ConsumeEmailChangeChallenge(ctx context.Context, 
 
 	record, err := impl.querier.ConsumeEmailChangeChallenge(ctx, params)
 	if errors.Is(err, pgx.ErrNoRows) {
-		outcome, inspectErr := impl.inspectChallengeMiss(ctx, params.SessionID, session.ChallengeKindEmailChange, params.MaxAttempts)
+		outcome, inspectErr := impl.inspectChallengeMiss(ctx, params.SessionID, session.ChallengeKindEmailChangeNew, params.MaxAttempts)
 		return &session.EmailChangeChallengeConsumeResult{Outcome: outcome}, inspectErr
 	}
 	if err != nil {
 		slog.ErrorContext(ctx, "Failed to consume email-change challenge", common.ErrAttr(err))
+		return nil, err
+	}
+	outcome, err := mutationOutcome(record.Outcome)
+	if err != nil {
+		return nil, err
+	}
+	if outcome == session.TransitionInvalidCode && record.FailedAttempts >= params.MaxAttempts {
+		outcome = session.TransitionAttemptsExhausted
+	}
+	return &session.EmailChangeChallengeConsumeResult{
+		Outcome: outcome,
+		Email:   record.VerifiedEmail,
+		Session: storedSession(
+			record.SessionID,
+			record.State,
+			record.Version,
+			record.UserID,
+			record.Data,
+			record.ExpiresAt,
+			record.ChallengeKind,
+			record.ChallengeEmail,
+			record.VerifyRegistration,
+		),
+		FailedAttempts: record.FailedAttempts,
+	}, nil
+}
+
+func (impl *BusinessStoreImpl) AdvanceEmailChangeChallenge(ctx context.Context, params *dbgen.AdvanceEmailChangeChallengeParams) (*session.EmailChangeChallengeConsumeResult, error) {
+	if params == nil || params.SessionID == "" || !params.ChallengeCode.Valid ||
+		!params.NewEmail.Valid || params.NewEmail.String == "" || !params.NewCode.Valid || params.NewCode.String == "" ||
+		params.ChallengeTtl <= 0 || params.MaxAttempts <= 0 {
+		return nil, ErrInvalidInput
+	}
+	if impl.querier == nil {
+		return nil, ErrMaintenance
+	}
+	record, err := impl.querier.AdvanceEmailChangeChallenge(ctx, params)
+	if errors.Is(err, pgx.ErrNoRows) {
+		outcome, inspectErr := impl.inspectChallengeMiss(ctx, params.SessionID, session.ChallengeKindEmailChange, params.MaxAttempts)
+		return &session.EmailChangeChallengeConsumeResult{Outcome: outcome}, inspectErr
+	}
+	if err != nil {
+		slog.ErrorContext(ctx, "Failed to advance email-change challenge", common.ErrAttr(err))
 		return nil, err
 	}
 	outcome, err := mutationOutcome(record.Outcome)
@@ -978,7 +1025,7 @@ func (impl *BusinessStoreImpl) CreateNewOrganization(ctx context.Context, name s
 	if org != nil {
 		slog.InfoContext(ctx, "Created organization in DB", "name", name, "id", org.ID)
 
-		cacheKey := orgCacheKey(org.ID)
+		cacheKey := OrgCacheKey(org.ID)
 		_ = impl.cache.Set(ctx, cacheKey, org)
 
 		// invalidate user orgs in cache as we just created another one
@@ -1049,7 +1096,7 @@ func (impl *BusinessStoreImpl) SoftDeleteUser(ctx context.Context, user *dbgen.U
 				continue
 			}
 			// owned org: actually deleted at the DB level, so negative-cache the org key.
-			_ = impl.cache.SetMissing(ctx, orgCacheKey(org.Organization.ID))
+			_ = impl.cache.SetMissing(ctx, OrgCacheKey(org.Organization.ID))
 			impl.invalidateOrgPropertiesCache(ctx, org.Organization.ID, nil)
 			impl.invalidateOrgFormsCache(ctx, org.Organization.ID, nil)
 			if members, mErr := impl.querier.GetOrganizationUsers(ctx, org.Organization.ID); mErr == nil {
@@ -1208,7 +1255,14 @@ func (impl *BusinessStoreImpl) RetrievePropertyBySitekey(ctx context.Context, si
 	}
 
 	if impl.querier != nil {
-		reader.QueryFunc = impl.querier.GetPropertyByExternalID
+		reader.QueryFunc = func(ctx context.Context, externalID pgtype.UUID) (*dbgen.Property, error) {
+			property, err := impl.querier.GetPropertyByExternalID(ctx, externalID)
+			if err != nil {
+				return nil, err
+			}
+			normalizePropertyDomain(ctx, property)
+			return property, nil
+		}
 		reader.QueryKeyFunc = queryKeySitekeyUUID
 	}
 
@@ -1253,6 +1307,7 @@ func (impl *BusinessStoreImpl) RetrievePropertiesBySitekey(ctx context.Context, 
 	}
 
 	for _, item := range items {
+		normalizePropertyDomain(ctx, item)
 		sitekey := UUIDToSiteKey(item.ExternalID)
 		cacheKey := PropertyBySitekeyCacheKey(sitekey)
 		_ = impl.cache.SetEx(ctx, cacheKey, item, propertyTTL, defaultCacheRefresh)
@@ -1283,6 +1338,7 @@ func (impl *BusinessStoreImpl) RetrievePropertiesByID(ctx context.Context, batch
 	}
 
 	for _, item := range items {
+		normalizePropertyDomain(ctx, item)
 		sitekey := UUIDToSiteKey(item.ExternalID)
 		cacheKey := PropertyBySitekeyCacheKey(sitekey)
 		_ = impl.cache.SetEx(ctx, cacheKey, item, propertyTTL, defaultCacheRefresh)
@@ -1601,7 +1657,7 @@ func (impl *BusinessStoreImpl) RetrieveOrganizationStats(ctx context.Context, us
 }
 
 func (impl *BusinessStoreImpl) retrieveOrganizationWithAccess(ctx context.Context, userID, orgID int32) (*dbgen.Organization, dbgen.NullAccessLevel, error) {
-	cacheKey := orgCacheKey(orgID)
+	cacheKey := OrgCacheKey(orgID)
 
 	if org, err := FetchCachedOne[dbgen.Organization](ctx, impl.cache, cacheKey); err == nil {
 		if org.UserID.Int32 == userID {
@@ -1671,11 +1727,24 @@ func (impl *BusinessStoreImpl) retrieveOrganizationWithAccess(ctx context.Contex
 	return org, orgAndAccess.Level, nil
 }
 
+func normalizePropertyDomain(ctx context.Context, property *dbgen.Property) {
+	if property == nil || property.Domain == "" || property.DomainASCII != "" {
+		return
+	}
+	domain, err := idna.Lookup.ToASCII(property.Domain)
+	if err != nil {
+		slog.WarnContext(ctx, "Failed to normalize property domain", "propID", property.ID, "domain", property.Domain, common.ErrAttr(err))
+		return
+	}
+	property.DomainASCII = domain
+}
+
 func (impl *BusinessStoreImpl) cacheProperty(ctx context.Context, property *dbgen.Property) {
 	if property == nil {
 		return
 	}
 
+	normalizePropertyDomain(ctx, property)
 	key := PropertyByIDCacheKey(property.ID)
 	_ = impl.cache.Set(ctx, key, property)
 	sitekey := UUIDToSiteKey(property.ExternalID)
@@ -1765,7 +1834,8 @@ func (impl *BusinessStoreImpl) retrieveOrgProperty(ctx context.Context, orgID, p
 
 	if properties, err := FetchCachedArray[dbgen.Property](ctx, impl.cache, orgPropertiesCacheKey(orgID, OrgPropertiesSortDateAscending)); err == nil {
 		if index := slices.IndexFunc(properties, func(p *dbgen.Property) bool { return p.ID == propID }); index != -1 {
-			property := properties[index]
+			property := new(dbgen.Property)
+			*property = *properties[index]
 			impl.cacheProperty(ctx, property)
 			return property, nil
 		}
@@ -1836,6 +1906,7 @@ func (impl *BusinessStoreImpl) FindOrgProperty(ctx context.Context, name string,
 		return nil, err
 	}
 
+	normalizePropertyDomain(ctx, property)
 	return property, nil
 }
 
@@ -2355,32 +2426,41 @@ type orgPropertiesQueryParams struct {
 }
 
 func (impl *BusinessStoreImpl) queryOrgProperties(ctx context.Context, params *orgPropertiesQueryParams) ([]*dbgen.Property, error) {
+	var properties []*dbgen.Property
+	var err error
 	switch params.Sort {
 	case OrgPropertiesSortDateDescending:
-		return impl.querier.GetOrgPropertiesByDateDescending(ctx, &dbgen.GetOrgPropertiesByDateDescendingParams{
+		properties, err = impl.querier.GetOrgPropertiesByDateDescending(ctx, &dbgen.GetOrgPropertiesByDateDescendingParams{
 			OrgID:  Int(params.OrgID),
 			Offset: params.Offset,
 			Limit:  params.Limit,
 		})
 	case OrgPropertiesSortNameAscending:
-		return impl.querier.GetOrgPropertiesByNameAscending(ctx, &dbgen.GetOrgPropertiesByNameAscendingParams{
+		properties, err = impl.querier.GetOrgPropertiesByNameAscending(ctx, &dbgen.GetOrgPropertiesByNameAscendingParams{
 			OrgID:  Int(params.OrgID),
 			Offset: params.Offset,
 			Limit:  params.Limit,
 		})
 	case OrgPropertiesSortNameDescending:
-		return impl.querier.GetOrgPropertiesByNameDescending(ctx, &dbgen.GetOrgPropertiesByNameDescendingParams{
+		properties, err = impl.querier.GetOrgPropertiesByNameDescending(ctx, &dbgen.GetOrgPropertiesByNameDescendingParams{
 			OrgID:  Int(params.OrgID),
 			Offset: params.Offset,
 			Limit:  params.Limit,
 		})
 	default:
-		return impl.querier.GetOrgPropertiesByDateAscending(ctx, &dbgen.GetOrgPropertiesByDateAscendingParams{
+		properties, err = impl.querier.GetOrgPropertiesByDateAscending(ctx, &dbgen.GetOrgPropertiesByDateAscendingParams{
 			OrgID:  Int(params.OrgID),
 			Offset: params.Offset,
 			Limit:  params.Limit,
 		})
 	}
+	if err != nil {
+		return nil, err
+	}
+	for _, property := range properties {
+		normalizePropertyDomain(ctx, property)
+	}
+	return properties, nil
 }
 
 func (impl *BusinessStoreImpl) RetrieveOrgProperties(ctx context.Context, org *dbgen.Organization, sort OrgPropertiesSort, offset, limit int) ([]*dbgen.Property, bool, error) {
@@ -2553,7 +2633,7 @@ func (impl *BusinessStoreImpl) UpdateOrganization(ctx context.Context, user *dbg
 
 	slog.InfoContext(ctx, "Updated organization", "name", name, "orgID", org.ID)
 
-	cacheKey := orgCacheKey(updatedOrg.ID)
+	cacheKey := OrgCacheKey(updatedOrg.ID)
 	_ = impl.cache.Set(ctx, cacheKey, updatedOrg)
 	// invalidate user org. in cache as we just updated name
 	_ = impl.cache.Delete(ctx, UserOrgsCacheKey(updatedOrg.UserID.Int32))
@@ -2579,7 +2659,7 @@ func (impl *BusinessStoreImpl) SoftDeleteOrganization(ctx context.Context, org *
 	}
 
 	// update caches
-	_ = impl.cache.SetMissing(ctx, orgCacheKey(org.ID))
+	_ = impl.cache.SetMissing(ctx, OrgCacheKey(org.ID))
 	_ = impl.cache.Delete(ctx, orgPropertiesCountCacheKey(org.ID))
 	impl.invalidateOrganizationStatsCache(ctx, user.ID)
 	// invalidate user orgs in cache as we just deleted one
@@ -2743,7 +2823,7 @@ func (impl *BusinessStoreImpl) JoinOrg(ctx context.Context, orgID int32, user *d
 	_ = impl.cache.Delete(ctx, orgUsersCacheKey(orgID))
 
 	var orgName string
-	if org, err := FetchCachedOne[dbgen.Organization](ctx, impl.cache, orgCacheKey(orgID)); err == nil {
+	if org, err := FetchCachedOne[dbgen.Organization](ctx, impl.cache, OrgCacheKey(orgID)); err == nil {
 		orgName = org.Name
 	}
 
@@ -2776,7 +2856,7 @@ func (impl *BusinessStoreImpl) LeaveOrg(ctx context.Context, orgID int32, user *
 	_ = impl.cache.Delete(ctx, orgUsersCacheKey(orgID))
 
 	var orgName string
-	if org, err := FetchCachedOne[dbgen.Organization](ctx, impl.cache, orgCacheKey(orgID)); err == nil {
+	if org, err := FetchCachedOne[dbgen.Organization](ctx, impl.cache, OrgCacheKey(orgID)); err == nil {
 		orgName = org.Name
 	}
 
@@ -2978,7 +3058,7 @@ func (impl *BusinessStoreImpl) CreateAPIKey(ctx context.Context, user *dbgen.Use
 
 		var orgName string
 		if params.OrgID.Valid {
-			if org, err := FetchCachedOne[dbgen.Organization](ctx, impl.cache, orgCacheKey(params.OrgID.Int32)); err == nil {
+			if org, err := FetchCachedOne[dbgen.Organization](ctx, impl.cache, OrgCacheKey(params.OrgID.Int32)); err == nil {
 				orgName = org.Name
 			}
 		}
@@ -3232,6 +3312,9 @@ func (impl *BusinessStoreImpl) RetrieveSoftDeletedProperties(ctx context.Context
 
 	slog.DebugContext(ctx, "Fetched soft-deleted properties", "count", len(properties), "before", before)
 
+	for _, property := range properties {
+		normalizePropertyDomain(ctx, &property.Property)
+	}
 	return properties, nil
 }
 
@@ -3491,6 +3574,9 @@ func (impl *BusinessStoreImpl) RetrieveProperties(ctx context.Context, limit int
 
 	slog.DebugContext(ctx, "Fetched properties", "count", len(properties))
 
+	for _, property := range properties {
+		normalizePropertyDomain(ctx, property)
+	}
 	return properties, nil
 }
 
@@ -4111,7 +4197,7 @@ func (impl *BusinessStoreImpl) TransferOrganization(ctx context.Context, user *d
 	}
 	_ = impl.cache.Delete(ctx, UserOrgsCacheKey(user.ID))
 	_ = impl.cache.Delete(ctx, UserOrgsCacheKey(newOwner.ID))
-	_ = impl.cache.Delete(ctx, orgCacheKey(org.ID))
+	_ = impl.cache.Delete(ctx, OrgCacheKey(org.ID))
 	_ = impl.cache.Delete(ctx, orgUsersCacheKey(org.ID))
 	impl.invalidateOrgPropertiesCache(ctx, org.ID, nil /*all properties*/)
 	impl.invalidateOrgFormsCache(ctx, org.ID, nil /*all forms*/)
@@ -4883,7 +4969,7 @@ func (impl *BusinessStoreImpl) CreateDifficultyRule(ctx context.Context, user *d
 
 	// for UI (portal) codepath org will always be cached because we opened it first and we care about cache cleanup
 	// only for portal (even if we use this method from API and it's not cached - noone cares)
-	if org, err := FetchCachedOne[dbgen.Organization](ctx, impl.cache, orgCacheKey(rule.OrgID.Int32)); err == nil {
+	if org, err := FetchCachedOne[dbgen.Organization](ctx, impl.cache, OrgCacheKey(rule.OrgID.Int32)); err == nil {
 		impl.invalidateOrganizationStatsCache(ctx, org.UserID.Int32)
 	}
 
