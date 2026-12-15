@@ -14,6 +14,8 @@ type IdentifierHasher interface {
 	Encrypt64(id int64) string
 	Decrypt(id string) (int, error)
 	Decrypt64(id string) (int64, error)
+	EncryptArray(ids []int) string
+	DecryptArray(hash string) ([]int, error)
 }
 
 // this is an exact copy of otter's Loader
@@ -70,9 +72,13 @@ type TimeSeriesStore interface {
 	RetrieveMonthlyFormsReportStats(ctx context.Context, userID int32, from, mid, to time.Time) (*UserFormsReportStats, error)
 	RetrieveOrgStatsByPeriod(ctx context.Context, orgID int32, period TimePeriod, topPropertiesLimit int) (*OrgTimePeriodStats, error)
 	RetrievePropertyStatsByPeriod(ctx context.Context, orgID, propertyID int32, period TimePeriod) ([]*TimePeriodStat, error)
+	// GetCachedPropertyStatsByPeriod reports a cache hit even when the cached series is empty.
+	GetCachedPropertyStatsByPeriod(ctx context.Context, orgID, propertyID int32, period TimePeriod) ([]*TimePeriodStat, bool)
+	RetrievePropertyUserAgentStats(ctx context.Context, orgID, propertyID int32, period TimePeriod) (*PropertyUserAgentStats, error)
 	RetrieveFormStatsByPeriod(ctx context.Context, orgID, formID int32, period TimePeriod) ([]*FormSubmitStat, error)
 	RetrieveFailingForms(ctx context.Context, threshold, limit int) ([]*FailingFormCandidate, error)
-	RetrievePropertyRuleStatsByPeriod(ctx context.Context, userID, orgID, propertyID int32, period TimePeriod) ([]*TimeCount, error)
+	// RetrievePropertyRuleStatsByPeriod reads daily stats from a UTC day boundary.
+	RetrievePropertyRuleStatsByPeriod(ctx context.Context, userID, orgID, propertyID int32, from time.Time) ([]RuleTimeCount, error)
 	RetrieveRecentTopProperties(ctx context.Context, limit int) (map[int32]uint, error)
 	DeleteFormsData(ctx context.Context, formIDs []int32) error
 	DeletePropertiesData(ctx context.Context, propertyIDs []int32) error

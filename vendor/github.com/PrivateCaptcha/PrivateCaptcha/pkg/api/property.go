@@ -5,6 +5,7 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"math"
@@ -96,13 +97,19 @@ func (p *apiPropertySettings) Normalize() {
 		minDifficultyLevel = int(common.DifficultyLevelSmall - common.DifficultyDelta)
 		maxDifficultyLevel = int(common.MaxDifficultyLevel)
 	)
-	p.Level = max(minDifficultyLevel, min(maxDifficultyLevel, p.Level))
+	if p.Level != nil {
+		v := max(minDifficultyLevel, min(maxDifficultyLevel, *p.Level))
+		p.Level = &v
+	}
 
 	const (
 		maxMaxReplayValue = 1_000_000
 		minMaxReplayValue = 1
 	)
-	p.MaxReplayCount = max(minMaxReplayValue, min(p.MaxReplayCount, maxMaxReplayValue))
+	if p.MaxReplayCount != nil {
+		v := max(minMaxReplayValue, min(*p.MaxReplayCount, maxMaxReplayValue))
+		p.MaxReplayCount = &v
+	}
 	if p.EdgeTokenValiditySeconds != nil {
 		seconds := max(0, min(*p.EdgeTokenValiditySeconds, int(maxEdgeTokenTTL/time.Second)))
 		if index := db.EdgeTokenValidityIndex(time.Duration(seconds) * time.Second); index > 0 {
@@ -111,24 +118,85 @@ func (p *apiPropertySettings) Normalize() {
 		p.EdgeTokenValiditySeconds = &seconds
 	}
 
-	switch p.Growth {
-	case string(dbgen.DifficultyGrowthConstant),
-		string(dbgen.DifficultyGrowthFast),
-		string(dbgen.DifficultyGrowthMedium),
-		string(dbgen.DifficultyGrowthSlow):
-	default:
-		p.Growth = string(dbgen.DifficultyGrowthMedium)
+	if p.Growth != nil {
+		switch *p.Growth {
+		case string(dbgen.DifficultyGrowthConstant),
+			string(dbgen.DifficultyGrowthFast),
+			string(dbgen.DifficultyGrowthMedium),
+			string(dbgen.DifficultyGrowthSlow):
+		default:
+			v := string(dbgen.DifficultyGrowthMedium)
+			p.Growth = &v
+		}
 	}
 
-	if p.ValiditySeconds > 0 {
-		validitySeconds := min(p.ValiditySeconds, int(puzzle.MaxValidityPeriod/time.Second))
-		validity := time.Duration(validitySeconds) * time.Second
-		validityIndex := puzzle.ValidityIntervalToIndex(validity)
-		p.ValiditySeconds = int(puzzle.ValidityDurations[validityIndex].Seconds())
-	} else {
-		const defaultValidityPeriod = 6 * time.Hour
-		p.ValiditySeconds = int(defaultValidityPeriod.Seconds())
+	if p.ValiditySeconds != nil {
+		if *p.ValiditySeconds > 0 {
+			validitySeconds := min(*p.ValiditySeconds, int(puzzle.MaxValidityPeriod/time.Second))
+			validity := time.Duration(validitySeconds) * time.Second
+			if index := db.EdgeTokenValidityIndex(validity); index > 0 {
+				v := int(puzzle.ValidityDurations[index-1].Seconds())
+				p.ValiditySeconds = &v
+			}
+		} else {
+			const defaultValidityPeriod = 6 * time.Hour
+			v := int(defaultValidityPeriod.Seconds())
+			p.ValiditySeconds = &v
+		}
 	}
+}
+
+// applyCreateDefaults fills omitted (nil) settings with the values used when
+// creating a new property. It is a no-op for fields the caller supplied so
+// that explicit values keep their normalized form. This must be called after
+// Normalize so that the update path can reuse Normalize without forcing
+// defaults onto omitted fields.
+func (p *apiPropertySettings) applyCreateDefaults() {
+	if p.Level == nil {
+		v := int(common.DifficultyLevelSmall - common.DifficultyDelta)
+		p.Level = &v
+	}
+	if p.Growth == nil {
+		v := string(dbgen.DifficultyGrowthMedium)
+		p.Growth = &v
+	}
+	if p.ValiditySeconds == nil {
+		v := int((6 * time.Hour).Seconds())
+		p.ValiditySeconds = &v
+	}
+	if p.MaxReplayCount == nil {
+		v := 1
+		p.MaxReplayCount = &v
+	}
+	if p.AllowSubdomains == nil {
+		v := false
+		p.AllowSubdomains = &v
+	}
+	if p.AllowLocalhost == nil {
+		v := false
+		p.AllowLocalhost = &v
+	}
+}
+
+func ptrIntOr(p *int, def int) int {
+	if p != nil {
+		return *p
+	}
+	return def
+}
+
+func ptrStringOr(p *string, def string) string {
+	if p != nil {
+		return *p
+	}
+	return def
+}
+
+func ptrBoolOr(p *bool, def bool) bool {
+	if p != nil {
+		return *p
+	}
+	return def
 }
 
 func (s *Server) canUseArgon2ID(ctx context.Context, userID, orgID *int32) bool {
@@ -162,6 +230,7 @@ func (s *Server) readCreatePropertiesRequest(ctx context.Context, r *http.Reques
 	}
 
 	canUseArgon2ID := s.canUseArgon2ID(ctx, &userID, &orgID)
+	canUseEmptyDomains := s.FeatureFlags.Enabled(ctx, common.FeatureEmptyDomains, &userID, &orgID)
 	for decoder.More() {
 		if len(inputs) >= maxPropertiesBatchSize {
 			slog.WarnContext(ctx, "Too many properties in a batch", "count", len(inputs), "max", maxPropertiesBatchSize)
@@ -195,29 +264,39 @@ func (s *Server) readCreatePropertiesRequest(ctx context.Context, r *http.Reques
 
 		namesMap[name] = struct{}{}
 
+		domain := ""
 		if len(input.Domain) > 0 {
-			domain, err := common.ParseDomainName(input.Domain)
-			if err != nil {
+			parsed, err := common.ParseDomainName(input.Domain)
+			if err != nil && !errors.Is(err, common.ErrEmptyDomain) {
 				ilog.WarnContext(ctx, "Failed to parse domain name", common.ErrAttr(err))
 				return nil, common.StatusPropertyDomainFormatError, nil
 			}
-
-			if common.IsLocalhost(domain) {
-				ilog.WarnContext(ctx, "Property domain name is localhost")
-				return nil, common.StatusPropertyDomainLocalhostError, nil
+			if err == nil {
+				domain = parsed
+				if common.IsLocalhost(domain) {
+					ilog.WarnContext(ctx, "Property domain name is localhost")
+					return nil, common.StatusPropertyDomainLocalhostError, nil
+				}
+				if common.IsIPAddress(domain) {
+					ilog.WarnContext(ctx, "Property domain name is IP")
+					return nil, common.StatusPropertyDomainIPAddrError, nil
+				}
+				if _, err := idna.Lookup.ToASCII(domain); err != nil {
+					ilog.WarnContext(ctx, "Failed to convert domain name to ASCII", common.ErrAttr(err))
+					return nil, common.StatusPropertyDomainNameInvalidError, nil
+				}
+				domain = strings.ToLower(domain)
 			}
-
-			if common.IsIPAddress(domain) {
-				ilog.WarnContext(ctx, "Property domain name is IP")
-				return nil, common.StatusPropertyDomainIPAddrError, nil
-			}
-
-			if _, err := idna.Lookup.ToASCII(domain); err != nil {
-				ilog.WarnContext(ctx, "Failed to convert domain name to ASCII", common.ErrAttr(err))
-				return nil, common.StatusPropertyDomainNameInvalidError, nil
-			}
+			// err == ErrEmptyDomain: a non-empty raw input parsed to empty;
+			// leave domain == "" so the feature-flag gate below decides it.
 		}
 
+		if (len(domain) == 0) && !canUseEmptyDomains {
+			ilog.WarnContext(ctx, "Property domain is empty")
+			return nil, common.StatusPropertyDomainEmptyError, nil
+		}
+
+		input.Domain = domain
 		inputs = append(inputs, &input)
 	}
 
@@ -390,6 +469,7 @@ func (s *Server) doCreateProperties(ctx context.Context, tlog *slog.Logger, user
 	results := make([]*operationResult, 0, len(params.Properties))
 	limitCheckIndex := 1
 	canUseArgon2ID := s.canUseArgon2ID(ctx, &user.ID, &org.ID)
+	canUseEmptyDomains := s.FeatureFlags.Enabled(ctx, common.FeatureEmptyDomains, &user.ID, &org.ID)
 
 	for i, property := range params.Properties {
 		if i > 0 {
@@ -407,8 +487,11 @@ func (s *Server) doCreateProperties(ctx context.Context, tlog *slog.Logger, user
 		if !canUseArgon2ID && property.Challenge == string(dbgen.ChallengeTypeArgon2ID) {
 			tlog.WarnContext(ctx, "Property challenge is not supported", "index", i, "challenge", property.Challenge)
 			status = common.StatusPropertyChallengeUnsupportedError
+		} else if !canUseEmptyDomains && (len(property.Domain) == 0) {
+			tlog.WarnContext(ctx, "Property domain is empty", "index", i)
+			status = common.StatusPropertyDomainEmptyError
 		} else {
-			status = s.doCreateProperty(ctx, tlog.With("index", i), property, user, org)
+			status = s.doCreateProperty(ctx, tlog.With("index", i), property, user, org, canUseEmptyDomains)
 		}
 		results = append(results, &operationResult{Code: status})
 
@@ -428,17 +511,22 @@ func (s *Server) doCreateProperties(ctx context.Context, tlog *slog.Logger, user
 	return results, nil
 }
 
-func (s *Server) doCreateProperty(ctx context.Context, tlog *slog.Logger, property *apiCreatePropertyInput, user *dbgen.User, org *dbgen.Organization) common.StatusCode {
+func (s *Server) doCreateProperty(ctx context.Context, tlog *slog.Logger, property *apiCreatePropertyInput, user *dbgen.User, org *dbgen.Organization, canUseEmptyDomain bool) common.StatusCode {
 	// this should have been filtered out when we validated user request
 	// but we repeat this here because we save to DB _exact_ user request
 	domain := ""
 	if len(property.Domain) > 0 {
 		var err error
 		domain, err = common.ParseDomainName(property.Domain)
-		if err != nil {
+		if err != nil && !errors.Is(err, common.ErrEmptyDomain) {
 			tlog.WarnContext(ctx, "Failed to parse domain name", "domain", property.Domain, common.ErrAttr(err))
 			return common.StatusPropertyDomainFormatError
 		}
+	}
+
+	if (len(domain) == 0) && !canUseEmptyDomain {
+		tlog.WarnContext(ctx, "Property domain is empty")
+		return common.StatusPropertyDomainEmptyError
 	}
 
 	// NOTE: we do NOT validate property name "for real" (against other org properties) due to too many DB roundtrips.
@@ -446,16 +534,13 @@ func (s *Server) doCreateProperty(ctx context.Context, tlog *slog.Logger, proper
 	// instead of StatusPropertyNameDuplicateError
 
 	property.Normalize()
+	property.applyCreateDefaults()
 	var edgeTTL time.Duration
 	if property.EdgeTokenValiditySeconds != nil {
 		edgeTTL = time.Duration(*property.EdgeTokenValiditySeconds) * time.Second
 	}
 	if err := s.EdgeTokens.ValidateLifetime(ctx, edgeTTL); err != nil {
 		return common.StatusPropertyEdgeIntervalError
-	}
-	if edgeTTL > 0 && !s.FeatureFlags.Enabled(ctx, common.FeatureEdgeTokens, &user.ID, &org.ID) {
-		tlog.WarnContext(ctx, "Edge tokens are not enabled", "userID", user.ID, "orgID", org.ID)
-		return common.StatusPropertyPermissionsError
 	}
 	if err := s.EdgeTokens.ValidateProperty(ctx, domain, edgeTTL); err != nil {
 		return common.StatusPropertyEdgeDomainError
@@ -465,13 +550,13 @@ func (s *Server) doCreateProperty(ctx context.Context, tlog *slog.Logger, proper
 		Name:                      property.Name,
 		CreatorID:                 db.Int(user.ID),
 		Domain:                    domain,
-		Level:                     db.Int2(int16(property.Level)),
-		Growth:                    dbgen.DifficultyGrowth(property.Growth),
-		ValidityInterval:          time.Duration(property.ValiditySeconds) * time.Second,
+		Level:                     db.Int2(int16(*property.Level)),
+		Growth:                    dbgen.DifficultyGrowth(*property.Growth),
+		ValidityInterval:          time.Duration(*property.ValiditySeconds) * time.Second,
 		EdgeTokenValidityInterval: edgeTTL,
-		AllowSubdomains:           property.AllowSubdomains,
-		AllowLocalhost:            property.AllowLocalhost,
-		MaxReplayCount:            int32(property.MaxReplayCount),
+		AllowSubdomains:           *property.AllowSubdomains,
+		AllowLocalhost:            *property.AllowLocalhost,
+		MaxReplayCount:            int32(*property.MaxReplayCount),
 		Challenge:                 dbgen.NullChallengeType{ChallengeType: dbgen.ChallengeType(property.Challenge), Valid: property.Challenge != ""},
 	}, org)
 	if err != nil {
@@ -964,14 +1049,6 @@ func (s *Server) doUpdateProperty(ctx context.Context, tlog *slog.Logger, proper
 		return common.StatusPropertyEdgeIntervalError
 	}
 	if edgeTTL > 0 {
-		var orgID *int32
-		if org != nil {
-			orgID = &org.ID
-		}
-		if !s.FeatureFlags.Enabled(ctx, common.FeatureEdgeTokens, &user.ID, orgID) {
-			tlog.WarnContext(ctx, "Edge tokens are not enabled", "userID", user.ID, "orgID", orgID)
-			return common.StatusPropertyPermissionsError
-		}
 		if property, err := s.BusinessDB.Impl().GetCachedPropertyByID(ctx, int32(propertyID)); err == nil {
 			if err := s.EdgeTokens.ValidateProperty(ctx, property.Domain, edgeTTL); err != nil {
 				slog.ErrorContext(ctx, "Failed to validate property", "propID", property.ID, "domain", property.Domain, "ttl", edgeTTL, common.ErrAttr(err))
@@ -984,14 +1061,20 @@ func (s *Server) doUpdateProperty(ctx context.Context, tlog *slog.Logger, proper
 	params := &dbgen.UpdatePropertyParams{
 		ID:                        int32(propertyID),
 		Name:                      propertyInput.Name,
-		Level:                     db.Int2(int16(propertyInput.Level)),
-		Growth:                    dbgen.DifficultyGrowth(propertyInput.Growth),
-		ValidityInterval:          time.Duration(propertyInput.ValiditySeconds) * time.Second,
+		Level:                     db.Int2(int16(ptrIntOr(propertyInput.Level, int(common.DifficultyLevelSmall-common.DifficultyDelta)))),
+		PreserveLevel:             propertyInput.Level == nil,
+		Growth:                    dbgen.DifficultyGrowth(ptrStringOr(propertyInput.Growth, string(dbgen.DifficultyGrowthMedium))),
+		PreserveGrowth:            propertyInput.Growth == nil,
+		ValidityInterval:          time.Duration(ptrIntOr(propertyInput.ValiditySeconds, int((6*time.Hour).Seconds()))) * time.Second,
+		PreserveValidityInterval:  propertyInput.ValiditySeconds == nil,
 		EdgeTokenValidityInterval: edgeTTL,
 		PreserveEdgeTokenValidity: propertyInput.EdgeTokenValiditySeconds == nil,
-		AllowSubdomains:           propertyInput.AllowSubdomains,
-		AllowLocalhost:            propertyInput.AllowLocalhost,
-		MaxReplayCount:            int32(propertyInput.MaxReplayCount),
+		AllowSubdomains:           ptrBoolOr(propertyInput.AllowSubdomains, false),
+		PreserveAllowSubdomains:   propertyInput.AllowSubdomains == nil,
+		AllowLocalhost:            ptrBoolOr(propertyInput.AllowLocalhost, false),
+		PreserveAllowLocalhost:    propertyInput.AllowLocalhost == nil,
+		MaxReplayCount:            int32(ptrIntOr(propertyInput.MaxReplayCount, 1)),
+		PreserveMaxReplayCount:    propertyInput.MaxReplayCount == nil,
 		Challenge:                 dbgen.NullChallengeType{ChallengeType: dbgen.ChallengeType(propertyInput.Challenge), Valid: propertyInput.Challenge != ""},
 	}
 

@@ -34,6 +34,17 @@ type TimePeriodStat struct {
 	VerifiesCount int
 }
 
+type UserAgentCount struct {
+	Name  string `json:"name"`
+	Count uint64 `json:"count"`
+}
+
+type PropertyUserAgentStats struct {
+	Browsers []UserAgentCount `json:"browsers"`
+	OSes     []UserAgentCount `json:"oses"`
+	Devices  []UserAgentCount `json:"devices"`
+}
+
 type OrgPropertyTimePeriodStat struct {
 	PropertyID    int32
 	Timestamp     time.Time
@@ -54,6 +65,12 @@ type FormSubmitStat struct {
 type FailingFormCandidate struct {
 	FormID       int32
 	FailureCount uint32
+}
+
+type RuleTimeCount struct {
+	Timestamp time.Time
+	RuleID    int32 // Zero denotes historical counts without a rule ID.
+	Count     uint64
 }
 
 type TimeCount struct {

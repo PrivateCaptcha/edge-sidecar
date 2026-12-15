@@ -32,9 +32,6 @@ func (s *Server) setupEnterprise(rg *common.RouteGenerator, publicChain alice.Ch
 		return fmt.Sprintf("{%s}", s)
 	}
 
-	rg.Handle(rg.Get(common.WellKnownEndpoint, common.JWKSFileEndpoint), publicChain.Append(s.Metrics.APIHandler, s.RateLimiter.RateLimit), http.HandlerFunc(s.edgeJWKSHandler))
-	rg.Handle(rg.Get(common.GateEndpoint, common.PageEndpoint), publicChain.Append(s.Metrics.APIHandler, s.RateLimiter.RateLimit, s.Auth.GateSitekey), http.HandlerFunc(s.gatePageHandler))
-
 	// "portal" API
 	portalAPIChain := publicChain.Append(
 		s.Metrics.APIHandlerIDFunc(rg.LastPath),
@@ -75,7 +72,7 @@ func (s *Server) requestUser(ctx context.Context, readOnly bool) (*dbgen.User, *
 }
 
 func (s *Server) requestUserEx(ctx context.Context, readOnly bool, requiresSubscription bool) (*dbgen.User, *dbgen.APIKey, error) {
-	portalOwnerSource := &apiKeyOwnerSource{Store: s.BusinessDB, scope: dbgen.ApiKeyScopePortal}
+	portalOwnerSource := &apiKeyOwnerSource{Store: s.BusinessDB, Auth: s.Auth, scope: dbgen.ApiKeyScopePortal}
 	id, _, err := portalOwnerSource.OwnerID(ctx, time.Now().UTC())
 	if err != nil {
 		return nil, nil, err
@@ -218,12 +215,12 @@ func apiErrorHandlerID(r *http.Request) string {
 }
 
 func (s *Server) retrievePropertyRules(ctx context.Context, property *dbgen.Property) *rules.RulesPair {
+	rulesPair := &rules.RulesPair{}
 	impl := s.BusinessDB.Impl()
 	needsBackfill := false
 
-	var propertyRules *rules.CompiledRules
 	if cached, needsRefresh, err := impl.GetCachedCompiledPropertyRules(ctx, property.ID); err == nil {
-		propertyRules = cached
+		rulesPair.PropertyRules = cached
 		if needsRefresh || cached.IsStale() {
 			needsBackfill = true
 		}
@@ -233,10 +230,9 @@ func (s *Server) retrievePropertyRules(ctx context.Context, property *dbgen.Prop
 		slog.ErrorContext(ctx, "Failed to load cached compiled property rules", "propertyID", property.ID, common.ErrAttr(err))
 	}
 
-	var orgRules *rules.CompiledRules
 	if property.OrgID.Valid {
 		if cached, needsRefresh, err := impl.GetCachedCompiledOrgRules(ctx, property.OrgID.Int32); err == nil {
-			orgRules = cached
+			rulesPair.OrgRules = cached
 			if needsRefresh || cached.IsStale() {
 				needsBackfill = true
 			}
@@ -251,10 +247,11 @@ func (s *Server) retrievePropertyRules(ctx context.Context, property *dbgen.Prop
 		s.Auth.RefreshPropertyRules(ctx, property.ID)
 	}
 
-	return &rules.RulesPair{
-		PropertyRules: propertyRules,
-		OrgRules:      orgRules,
+	if rulesPair.Empty() {
+		rulesPair.SystemRules = s.SystemRules
 	}
+
+	return rulesPair
 }
 
 func (am *AuthMiddleware) RefreshPropertyRules(ctx context.Context, propertyID int32) {
