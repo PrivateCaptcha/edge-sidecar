@@ -1,0 +1,24 @@
+name: Abiline
+
+on:
+  issue_comment: # zizmor: ignore[dangerous-triggers]
+    types: [created]
+  issues:
+    types: [opened, closed]
+  pull_request_target: # zizmor: ignore[dangerous-triggers]
+    types: [closed]
+  workflow_run: # zizmor: ignore[dangerous-triggers]
+    workflows: [Abiline review capture]
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  abiline:
+    permissions:
+      actions: read
+      issues: read
+      pull-requests: read
+    uses: PrivateCaptcha/abiline/.github/workflows/abiline.yml@main # zizmor: ignore[unpinned-uses,ref-confusion]
+    secrets:
+      ABI_AGENT_API_KEY: ${{ secrets.ABI_AGENT_API_KEY }}
