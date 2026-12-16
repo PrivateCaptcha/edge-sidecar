@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/url"
+	"sync"
 	"time"
 
 	"github.com/PrivateCaptcha/PrivateCaptcha/pkg/common"
@@ -212,10 +213,22 @@ func (m *Manager) IssueEmailChangeChallenge(
 	})
 }
 
-func (m *Manager) ConsumeEmailChangeChallenge(ctx context.Context, sess *Session, code string, maxAttempts int32) (*ChallengeResult, error) {
+func (m *Manager) ConsumeEmailChangeChallenge(ctx context.Context, sess *Session, code, email string, maxAttempts int32) (*ChallengeResult, error) {
 	return m.Store.ConsumeEmailChangeChallenge(sessionContext(ctx, sess), EmailChangeChallengeConsume{
+		SessionID:      sess.ID(),
+		ChallengeCode:  code,
+		ChallengeEmail: email,
+		MaxAttempts:    maxAttempts,
+	})
+}
+
+func (m *Manager) AdvanceEmailChangeChallenge(ctx context.Context, sess *Session, code, newEmail, newCode string, challengeTTL time.Duration, maxAttempts int32) (*ChallengeResult, error) {
+	return m.Store.AdvanceEmailChangeChallenge(sessionContext(ctx, sess), EmailChangeChallengeAdvance{
 		SessionID:     sess.ID(),
 		ChallengeCode: code,
+		NewEmail:      newEmail,
+		NewCode:       newCode,
+		ChallengeTTL:  challengeTTL,
 		MaxAttempts:   maxAttempts,
 	})
 }
@@ -258,9 +271,9 @@ func (m *Manager) ClearCookie(w http.ResponseWriter, r *http.Request) {
 	w.Header().Add("Cache-Control", `no-cache="Set-Cookie"`)
 }
 
-func (m *Manager) Init(svc string, path string, interval time.Duration) {
+func (m *Manager) Init(svc string, path string, interval time.Duration, workers *sync.WaitGroup) {
 	m.Path = path
-	m.Store.Start(context.WithValue(context.Background(), common.ServiceContextKey, svc), interval)
+	m.Store.Start(context.WithValue(context.Background(), common.ServiceContextKey, svc), interval, workers)
 }
 
 // ScheduleExpirationRenewal refreshes the cookie and queues persistence without request-time I/O.

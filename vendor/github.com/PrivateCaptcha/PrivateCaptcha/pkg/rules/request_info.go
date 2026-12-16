@@ -36,6 +36,10 @@ func (ri *RequestInfo) UserAgent() string {
 	return *ri.userAgent
 }
 
+func (ri *RequestInfo) userAgentClientHints() []string {
+	return ri.r.Header.Values(common.HeaderClientHintsUserAgent)
+}
+
 func (ri *RequestInfo) ParsedUserAgent(parser *useragent.Parser) *useragent.UserAgent {
 	if ri.parsedUA == nil {
 		ua := parser.Parse(ri.UserAgent())
@@ -76,6 +80,10 @@ func (ri *RequestInfo) HasHeader(name string) bool {
 	// we canonicalize header name before
 	_, ok := ri.r.Header[name]
 	return ok
+}
+
+func (ri *RequestInfo) ClientHints() []string {
+	return ri.r.Header.Values(common.HeaderClientHints)
 }
 
 func (ri *RequestInfo) Domain() string {

@@ -7,14 +7,16 @@ import (
 )
 
 type VerifyResult struct {
-	UserID     int32
-	OrgID      int32
-	PropertyID int32
-	PuzzleID   uint64
-	Error      VerifyError
-	CreatedAt  time.Time
-	ExpiresAt  time.Time
-	Domain     string
+	UserID            int32
+	OrgID             int32
+	PropertyID        int32
+	PuzzleID          uint64
+	PuzzleVersion     uint8
+	Error             VerifyError
+	CreatedAt         time.Time
+	ExpiresAt         time.Time
+	Domain            string
+	EdgeTokenValidity time.Duration
 }
 
 func NewVerifyResult(verr VerifyError) *VerifyResult {
@@ -32,7 +34,8 @@ func (vr *VerifyResult) Valid() bool {
 
 func (vr *VerifyResult) Success() bool {
 	return (vr.Error == VerifyNoError) ||
-		(vr.Error == MaintenanceModeError)
+		(vr.Error == MaintenanceModeError) ||
+		(vr.Error == SolutionTimingError)
 }
 
 func (vr *VerifyResult) SetError(verr VerifyError) {
@@ -67,11 +70,13 @@ type Puzzle interface {
 	PuzzleID() uint64
 	PropertyID() [PropertyIDSize]byte
 	Expiration() time.Time
+	EdgeTokenValidity() time.Duration
+	Version() uint8
 	Serialize(ctx context.Context, salt *Salt, extraSalt []byte) (*PuzzlePayload, error)
 }
 
 type SolutionPayload interface {
-	VerifySolutions(ctx context.Context) (*Metadata, VerifyError)
+	VerifySolutions(ctx context.Context, minSolveTimeAtMedium, maxSolveTime *time.Duration) (*Metadata, VerifyError)
 	Puzzle() Puzzle
 	NeedsExtraSalt() bool
 	VerifySignature(ctx context.Context, salt *Salt, extraSalt []byte) error

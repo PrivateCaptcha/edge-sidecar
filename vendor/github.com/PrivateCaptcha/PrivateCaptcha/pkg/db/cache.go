@@ -344,6 +344,7 @@ const (
 	orgSearchCacheKeyPrefix
 	orgStatsCacheKeyPrefix
 	edgeSettingsBySitekeyCacheKeyPrefix
+	propertyUserAgentStatsCacheKeyPrefix
 	// IMPORTANT: add new fields ONLY to the end
 	// Add new fields _above_
 	CACHE_KEY_PREFIXES_COUNT
@@ -400,6 +401,7 @@ func init() {
 	cachePrefixToStrings[orgSearchCacheKeyPrefix] = "orgSearch/"
 	cachePrefixToStrings[orgStatsCacheKeyPrefix] = "orgStats/"
 	cachePrefixToStrings[edgeSettingsBySitekeyCacheKeyPrefix] = "edgeSitekey/"
+	cachePrefixToStrings[propertyUserAgentStatsCacheKeyPrefix] = "propertyUserAgentStats/"
 
 	for i, v := range cachePrefixToStrings {
 		if len(v) == 0 && i != int(retiredSessionCacheKeyPrefix) {
@@ -438,7 +440,10 @@ func init() {
 	gob.Register([]*common.TimeCount{})
 	gob.Register([]*common.OrgTimeCount{})
 	gob.Register([]*common.TimePeriodStat{})
+	gob.Register(&cachedPropertyStats{})
 	gob.Register(&common.OrgTimePeriodStats{})
+	gob.Register(&common.PropertyUserAgentStats{})
+	gob.Register(&cachedPropertyRuleStats{})
 	gob.Register([]*common.FormSubmitStat{})
 	gob.Register([]*dbgen.GetFormAuditLogsRow{})
 }
@@ -507,7 +512,7 @@ func StringCacheKey(prefix CacheKeyPrefix, value string) CacheKey {
 
 func UserCacheKey(id int32) CacheKey     { return Int32CacheKey(userCacheKeyPrefix, id) }
 func APIKeyCacheKey(str string) CacheKey { return StringCacheKey(apiKeyCacheKeyPrefix, str) }
-func orgCacheKey(orgID int32) CacheKey   { return Int32CacheKey(orgCacheKeyPrefix, orgID) }
+func OrgCacheKey(orgID int32) CacheKey   { return Int32CacheKey(orgCacheKeyPrefix, orgID) }
 func OrgPropertiesCacheKey(orgID int32, key string) CacheKey {
 	return CacheKey{Prefix: orgPropertiesCacheKeyPrefix, IntValue: orgID, StrValue: key}
 }
@@ -555,6 +560,13 @@ func userAccountStatsCacheKey(userID int32, key string) CacheKey {
 func propertyStatsCacheKey(propertyID int32, key string) CacheKey {
 	return CacheKey{Prefix: propertyStatsCacheKeyPrefix, IntValue: propertyID, StrValue: key}
 }
+func propertyRuleStatsCacheKey(propertyID int32, from time.Time) CacheKey {
+	return CacheKey{
+		Prefix:   propertyRuleStatsCacheKeyPrefix,
+		IntValue: propertyID,
+		StrValue: "byRule/" + from.Format(time.DateOnly),
+	}
+}
 func orgStatsCacheKey(orgID int32, key string) CacheKey {
 	return CacheKey{Prefix: orgStatsCacheKeyPrefix, IntValue: orgID, StrValue: key}
 }
@@ -587,9 +599,6 @@ func RawOrgRulesCacheKey(orgID int32) CacheKey {
 }
 func DifficultyRuleCacheKey(ruleID int32) CacheKey {
 	return Int32CacheKey(difficultyRuleCacheKeyPrefix, ruleID)
-}
-func propertyRuleStatsCacheKey(propertyID int32, key string) CacheKey {
-	return CacheKey{Prefix: propertyRuleStatsCacheKeyPrefix, IntValue: propertyID, StrValue: key}
 }
 func UserSettingsCacheKey(userID int32) CacheKey {
 	return Int32CacheKey(userSettingsCacheKeyPrefix, userID)
