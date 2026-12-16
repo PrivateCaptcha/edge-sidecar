@@ -1,6 +1,6 @@
 module github.com/PrivateCaptcha/edge-sidecar
 
-go 1.27.4
+go 1.27.5
 
 require (
 	github.com/PrivateCaptcha/PrivateCaptcha v1.48.0
