@@ -1,3 +1,4 @@
+const { setTimeout: sleep } = require('node:timers/promises');
 const { test, expect } = require('@playwright/test');
 
 const completePath = '/__privatecaptcha/complete';
@@ -5,12 +6,39 @@ const cookieName = '__Host-privatecaptcha-edge';
 const applicationText = 'PrivateCaptcha edge demo: application reached.';
 const trackingQuery = 'utm_source=newsletter&utm_medium=email&utm_campaign=fall%20sale&tag=a&tag=b&empty=&flag&plus=a+b&literal=a%2Bb&return=%2Faccount%3Fx%3D1%26y%3D2';
 
+function isStubPuzzle(payload) {
+  const [encoded, signature] = payload.split('.');
+  const puzzle = Buffer.from(encoded, 'base64');
+  if (!signature || ![1, 2, 3].includes(puzzle[0])) return false;
+
+  // The ID follows the version, a challenge byte in v2/v3, and the 16-byte property ID.
+  const idOffset = puzzle[0] === 1 ? 17 : 18;
+  return puzzle.length >= idOffset + 8 && puzzle.readBigUInt64LE(idOffset) === 0n;
+}
+
+async function fetchPropertyPuzzle(route) {
+  if (route.request().method() !== 'GET') return route.continue();
+
+  const maxAttempts = 7;
+  let delay = 500;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    const response = await route.fetch();
+    if (attempt === maxAttempts || !response.ok() || !isStubPuzzle(await response.text())) {
+      return route.fulfill({ response });
+    }
+    await response.dispose();
+    await sleep(delay);
+    delay = Math.min(delay * 2, 4000);
+  }
+}
+
 test('solving the hosted challenge authorizes the original URL and subsequent requests', async ({ page, context, baseURL }) => {
   test.setTimeout(120_000);
   const protectedPath = `/private?${trackingQuery}&long=${'a'.repeat(2100)}#resume`;
   const protectedURL = new URL(protectedPath, baseURL);
   const pageErrors = [];
   page.on('pageerror', error => pageErrors.push(error.message));
+  await page.route(url => url.pathname === '/puzzle', fetchPropertyPuzzle);
 
   const originalReferer = 'https://referrer.example/';
   const challenge = await page.goto(protectedPath, { referer: originalReferer });
